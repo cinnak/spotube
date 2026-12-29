@@ -1,0 +1,81 @@
+name: iOS 6.3.0 launch test
+on:
+  push:
+    branches: [test/ios-3382-launch]
+permissions:
+  contents: read
+jobs:
+  build-ios:
+    timeout-minutes: 120
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      # MobileVLCKit comes from CocoaPods; iosApp/Pods/ is gitignored and the workspace needs it.
+      - name: Cache CocoaPods
+        uses: actions/cache@v6
+        with:
+          path: iosApp/Pods
+          key: pods-${{ runner.os }}-${{ hashFiles('iosApp/Podfile.lock') }}
+
+      # Not --deployment: that fails whenever the runner's CocoaPods version differs from the one that
+      # wrote Podfile.lock. A plain install still installs the pod versions pinned in Podfile.lock.
+      - name: Install CocoaPods dependencies
+        # The stamp tells the iosApp scheme's pre-action (scripts/ensure-pods.sh) that pods are fresh,
+        # so the Xcode build doesn't run pod install a second time.
+        run: |
+          pod install --project-directory=iosApp
+          touch iosApp/Pods/.ensure-pods-stamp
+
+      # Unsigned on purpose: there is no Apple developer account in CI. The IPA is meant for sideloading
+      # (AltStore, Sideloadly, ...), which re-signs it with the user's own certificate.
+      # The Gradle build phase inside Xcode reads these as project properties.
+      - name: Boot iPhone simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available -j > /tmp/devices.json
+          udid=$(python3 -c 'import json; print(next(d["udid"] for k,v in sorted(json.load(open("/tmp/devices.json"))["devices"].items(),reverse=True) if ".iOS-" in k for d in v if d["name"].startswith("iPhone")))')
+          echo "UDID=$udid" >> "$GITHUB_ENV"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl list devices booted
+      - name: Build simulator app
+        env:
+          ORG_GRADLE_PROJECT_nightly: 'false'
+        run: |
+          xcodebuild -quiet -workspace iosApp/iosApp.xcworkspace -scheme iosApp -configuration Release -destination "id=$UDID" -derivedDataPath build/ios build
+      - name: Check three launches
+        run: |
+          set -euo pipefail
+          app=build/ios/Build/Products/Release-iphonesimulator/Spotube.app
+          id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
+          mkdir -p evidence
+          xcrun simctl install "$UDID" "$app"
+          for n in 1 2 3; do
+            result=$(xcrun simctl launch "$UDID" "$id")
+            echo "$result"
+            pid=${result##* }
+            sleep 20
+            xcrun simctl io "$UDID" screenshot "evidence/$n.png"
+            ps -p "$pid" -o comm= | grep 'Spotube.app/Spotube'
+            xcrun simctl terminate "$UDID" "$id"
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: launch-evidence
+          path: evidence/

@@ -1,0 +1,125 @@
+name: iOS 6.3.0 clock resilience package recovery
+on:
+  push:
+    branches: [build/ios-3382-clock-resilience-package]
+permissions:
+  contents: read
+jobs:
+  build-ios:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Record toolchain
+        run: |
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
+      - run: chmod +x gradlew
+      - name: Cache CocoaPods
+        uses: actions/cache@v6
+        with:
+          path: iosApp/Pods
+          key: pods-${{ runner.os }}-${{ hashFiles('iosApp/Podfile.lock') }}
+      - name: Install CocoaPods dependencies
+        run: |
+          pod install --project-directory=iosApp
+          touch iosApp/Pods/.ensure-pods-stamp
+      - name: Build unsigned Release iPhone app
+        env:
+          ORG_GRADLE_PROJECT_nightly: 'false'
+          ORG_GRADLE_PROJECT_buildNumber: ${{ github.run_number }}
+        run: >
+          xcodebuild
+          -workspace iosApp/iosApp.xcworkspace
+          -scheme iosApp
+          -configuration Release
+          -sdk iphoneos
+          -destination 'generic/platform=iOS'
+          -derivedDataPath build/ios
+          CODE_SIGNING_ALLOWED=NO
+          CODE_SIGNING_REQUIRED=NO
+          CODE_SIGN_IDENTITY=""
+          DEVELOPMENT_TEAM=""
+          build
+      - name: Package unsigned IPA and checksum
+        run: |
+          set -euo pipefail
+          APP=build/ios/Build/Products/Release-iphoneos/Spotube.app
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Spotube-ios-clock-resilience.ipa Payload
+          unzip -tq Spotube-ios-clock-resilience.ipa
+          shasum -a 256 Spotube-ios-clock-resilience.ipa > SHA256SUMS
+          git rev-parse HEAD > SOURCE_COMMIT
+      - name: Preserve package before additional checks
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-clock-resilience-ipa
+          path: |
+            Spotube-ios-clock-resilience.ipa
+            SHA256SUMS
+            SOURCE_COMMIT
+          if-no-files-found: error
+      - name: Verify packaged iPhoneOS ARM64 binary and marker
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c SHA256SUMS
+          python3 - <<'PY' | tee iphoneos-build.txt
+          import pathlib, plistlib, struct, uuid, zipfile
+          app = 'Payload/Spotube.app/'
+          with zipfile.ZipFile('Spotube-ios-clock-resilience.ipa') as z:
+              assert z.testzip() is None, 'Corrupt archive'
+              info = plistlib.loads(z.read(app + 'Info.plist'))
+              name = info['CFBundleExecutable']
+              b = z.read(app + name)
+              magic, cpu, subtype, kind, count, size, flags, reserved = struct.unpack_from('<8I', b)
+              assert magic == 0xfeedfacf and cpu == 0x0100000c and kind == 2, 'Expected thin ARM64 executable'
+              assert 32 + size <= len(b), 'Truncated load commands'
+              platforms, uuids = [], []
+              pos = 32
+              for _ in range(count):
+                  cmd, length = struct.unpack_from('<2I', b, pos)
+                  assert length >= 8 and pos + length <= 32 + size, 'Invalid load command'
+                  if cmd == 0x32:
+                      assert length >= 24
+                      platforms.append(struct.unpack_from('<I', b, pos + 8)[0])
+                  if cmd == 0x1b:
+                      assert length == 24
+                      uuids.append(str(uuid.UUID(bytes=b[pos + 8:pos + 24])))
+                  pos += length
+              assert pos == 32 + size and platforms == [2], f'Expected device iOS; platforms={platforms}'
+              assert len(uuids) == 1, 'Missing or duplicate UUID'
+              assert app + 'Frameworks/MobileVLCKit.framework/MobileVLCKit' in z.namelist(), 'Missing VLC'
+              marker = b'Native Rust log collection started'
+              candidates = [app + name] + [p for p in z.namelist() if p.startswith(app + 'Frameworks/') and not p.endswith('/') and (p.endswith('.dylib') or '.framework/' in p and p.rsplit('/', 1)[-1] == p.rsplit('.framework/', 1)[0].rsplit('/', 1)[-1])]
+              found = [p for p in candidates if marker in z.read(p)]
+              assert found, 'Native diagnostics marker absent from packaged executables'
+              print('ARM64 device iOS; executable UUID:', uuids[0])
+              print('Bundle:', info['CFBundleIdentifier'], info.get('CFBundleShortVersionString'), info.get('CFBundleVersion'))
+              print('Marker:', ', '.join(found))
+          PY
+          APP=build/ios/Build/Products/Release-iphoneos/Spotube.app
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")
+          otool -L "$APP/$executable" | tee linked-libraries.txt
+      - name: Upload binary verification evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-clock-resilience-verification
+          path: |
+            iphoneos-build.txt
+            linked-libraries.txt
+          if-no-files-found: warn
